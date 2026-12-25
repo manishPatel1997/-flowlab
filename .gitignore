@@ -1,0 +1,7 @@
+node_modules/
+dist/
+dist-server/
+*.zip
+data/boards.json.bak
+data/boards.corrupt.*.json
+.DS_Store
