@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, X } from "lucide-react";
 import { computeBounds, isInsideFrame } from "../shared/geometry";
+import { frameHotspots } from "../shared/prototype";
 import { applyPatch, type BoardPatch, diffItems, isEmptyPatch } from "../shared/merge";
 import type {
   Board,
@@ -21,9 +22,10 @@ import { BottomRightControls } from "./components/BottomRightControls";
 import { CanvasStage, type Viewport } from "./components/CanvasStage";
 import { LeftToolbar, type ToolMode } from "./components/LeftToolbar";
 import { McpConnectModal } from "./components/McpConnectModal";
+import { PresentOverlay } from "./components/PresentOverlay";
 import { SelectionToolbar } from "./components/SelectionToolbar";
 import { TopBar } from "./components/TopBar";
-import { exportBoardAsJson, exportBoardAsPng, exportBoardAsSvg, uploadLocalImageFile } from "./utils/exportBoard";
+import { exportBoardAsJson, exportBoardAsPng, exportBoardAsSvg, exportScreensAsZip, uploadLocalImageFile } from "./utils/exportBoard";
 import type { BoardTemplate } from "./utils/templates";
 
 interface HistoryStep {
@@ -96,6 +98,9 @@ export function App() {
   const [viewport, setViewport] = useState<Viewport>({ x: 80, y: 80, zoom: 0.92 });
   const [mcpModalOpen, setMcpModalOpen] = useState(false);
   const [presentingIdx, setPresentingIdx] = useState<number | null>(null);
+  const [exportStatus, setExportStatus] = useState<string | null>(null);
+  // Screens left by following arrows, for the Back button.
+  const [presentTrail, setPresentTrail] = useState<string[]>([]);
   const [clipboardItems, setClipboardItems] = useState<BoardItem[]>([]);
 
   const [historyPast, setHistoryPast] = useState<HistoryStep[]>([]);
@@ -341,6 +346,34 @@ export function App() {
     [board],
   );
 
+  const presentFrame = presentingIdx === null ? undefined : frames[presentingIdx];
+  const hotspots = useMemo(
+    () => (board && presentFrame ? frameHotspots(board.items, presentFrame) : []),
+    [board, presentFrame],
+  );
+
+  const showFrame = useCallback(
+    (frameId: string) => {
+      const idx = frames.findIndex((f) => f.id === frameId);
+      if (idx < 0) return;
+      setPresentingIdx(idx);
+      fitViewportToItems([frames[idx]], 40);
+    },
+    [fitViewportToItems, frames],
+  );
+
+  const followArrow = (frameId: string) => {
+    if (presentFrame) setPresentTrail((trail) => [...trail, presentFrame.id]);
+    showFrame(frameId);
+  };
+
+  const goBack = useCallback(() => {
+    const previous = presentTrail[presentTrail.length - 1];
+    if (!previous) return;
+    setPresentTrail(presentTrail.slice(0, -1));
+    showFrame(previous);
+  }, [presentTrail, showFrame]);
+
   const deleteSelected = useCallback(() => {
     if (!board || selectedIds.length === 0) return;
     const set = new Set(selectedIds);
@@ -492,7 +525,10 @@ export function App() {
       }
       if (presentingIdx !== null) {
         if (e.key === "Escape") setPresentingIdx(null);
-        else if (e.key === "ArrowRight" || e.key === " ") {
+        else if (e.key === "Backspace") {
+          e.preventDefault();
+          goBack();
+        } else if (e.key === "ArrowRight" || e.key === " ") {
           const next = Math.min(frames.length - 1, presentingIdx + 1);
           setPresentingIdx(next);
           if (frames[next]) fitViewportToItems([frames[next]], 40);
@@ -600,6 +636,7 @@ export function App() {
     duplicateSelected,
     fitViewportToItems,
     frames,
+    goBack,
     groupSelected,
     handleRedo,
     handleUndo,
@@ -722,10 +759,27 @@ export function App() {
     patchSelected({ zIndex: Math.max(0, minZ - 1) });
   };
 
+  const runExport = async (message: string, task: () => Promise<void>) => {
+    setExportStatus(message);
+    try {
+      await task();
+      setExportStatus(null);
+    } catch (error) {
+      setExportStatus(`Export failed: ${error instanceof Error ? error.message : String(error)}`);
+      setTimeout(() => setExportStatus(null), 6000);
+    }
+  };
+
+  // Play starts at the selected screen (or the screen of the selected element), else at the first one.
   const startPresentation = () => {
     if (frames.length === 0) return;
-    setPresentingIdx(0);
-    fitViewportToItems([frames[0]], 40);
+    const selected = board.items.find((i) => selectedIds.includes(i.id));
+    const frameId = selected?.type === "frame" ? selected.id : selected?.frameId;
+    const start = Math.max(0, frames.findIndex((f) => f.id === frameId));
+    setSelectedIds([]);
+    setPresentTrail([]);
+    setPresentingIdx(start);
+    fitViewportToItems([frames[start]], 40);
   };
 
   return (
@@ -752,6 +806,10 @@ export function App() {
         onDropImageFile={(file, pt) => void handleUploadImageAt(file, pt)}
       />
 
+      {presentingIdx !== null && (
+        <PresentOverlay viewport={viewport} hotspots={hotspots} frames={frames} onOpenFrame={followArrow} />
+      )}
+
       {presentingIdx === null ? (
         <>
           <TopBar
@@ -774,7 +832,12 @@ export function App() {
             onCreateBoard={handleCreateBoard}
             onDeleteBoard={handleDeleteBoard}
             onChangeBackground={handleChangeBackground}
-            onExportPng={() => void exportBoardAsPng(board)}
+            onExportPng={() => void runExport("Creating PNG...", () => exportBoardAsPng(board, selectedIds))}
+            onExportScreens={() =>
+              void runExport("Preparing screens...", () =>
+                exportScreensAsZip(board, (done, total) => setExportStatus(`Screen ${done} / ${total}`)),
+              )
+            }
             onExportSvg={() => void exportBoardAsSvg(board)}
             onExportJson={() => exportBoardAsJson(board)}
             onImportJson={handleImportJson}
@@ -857,6 +920,16 @@ export function App() {
         >
           <button
             className="flowlab-btn-icon"
+            disabled={presentTrail.length === 0}
+            onClick={goBack}
+            title="Back (Backspace)"
+            style={{ width: "auto", padding: "0 8px", fontSize: 12, fontWeight: 600, opacity: presentTrail.length ? 1 : 0.4 }}
+          >
+            ↩ Back
+          </button>
+          <div style={{ width: 1, height: 18, background: "#e0e2e8" }} />
+          <button
+            className="flowlab-btn-icon"
             disabled={presentingIdx <= 0}
             onClick={() => {
               const prev = Math.max(0, presentingIdx - 1);
@@ -884,6 +957,15 @@ export function App() {
           <button className="flowlab-btn-icon" onClick={() => setPresentingIdx(null)} title="Exit presentation (Esc)">
             <X size={16} />
           </button>
+        </div>
+      )}
+
+      {exportStatus && (
+        <div
+          className="flowlab-pill"
+          style={{ position: "fixed", bottom: 22, left: "50%", transform: "translateX(-50%)", padding: "10px 16px", fontSize: 13, fontWeight: 600, zIndex: 95, boxShadow: "var(--flowlab-shadow-lg)" }}
+        >
+          {exportStatus}
         </div>
       )}
 

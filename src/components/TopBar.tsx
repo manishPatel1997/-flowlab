@@ -48,6 +48,7 @@ interface TopBarProps {
   onDeleteBoard: (boardId: string) => void;
   onChangeBackground: (bg: BoardBackground) => void;
   onExportPng: () => void;
+  onExportScreens: () => void;
   onExportSvg: () => void;
   onExportJson: () => void;
   onImportJson: (file: File) => void;
@@ -85,6 +86,7 @@ export function TopBar({
   onDeleteBoard,
   onChangeBackground,
   onExportPng,
+  onExportScreens,
   onExportSvg,
   onExportJson,
   onImportJson,
@@ -391,8 +393,20 @@ export function TopBar({
                   setExportOpen(false);
                 }}
               >
-                <ImageIcon size={15} /> Export as PNG
+                <ImageIcon size={15} /> Export as PNG (HD)
               </button>
+              {frameCount > 0 && (
+                <button
+                  className="flowlab-secondary-btn"
+                  style={{ border: "none", justifyContent: "flex-start" }}
+                  onClick={() => {
+                    onExportScreens();
+                    setExportOpen(false);
+                  }}
+                >
+                  <ImageIcon size={15} /> All screens PNG (ZIP)
+                </button>
+              )}
               <button
                 className="flowlab-secondary-btn"
                 style={{ border: "none", justifyContent: "flex-start" }}

@@ -2,8 +2,9 @@ import { createElement } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { computeBounds, resolveConnectorEndpoints } from "../../shared/geometry";
-import type { Board, BoardItem, ShapeItem } from "../../shared/types";
+import type { Board, BoardItem, FrameItem, ShapeItem } from "../../shared/types";
 import { buildConnectorPath, ShapeSvg } from "../components/ShapeSvg";
+import { makeZip, type ZipFile } from "./zip";
 
 export function exportBoardAsJson(board: Board): void {
   const blob = new Blob([JSON.stringify(board, null, 2)], { type: "application/json" });
@@ -138,11 +139,12 @@ async function toDataUrl(src: string): Promise<string> {
   }
 }
 
-async function buildSvg(board: Board): Promise<{ svg: string; width: number; height: number }> {
-  const bounds = computeBounds(board.items);
-  const pad = 64;
-  const width = Math.max(800, Math.ceil(bounds.width + pad * 2));
-  const height = Math.max(600, Math.ceil(bounds.height + pad * 2));
+/** With `crop`, only that rectangle is drawn, without a margin. */
+async function buildSvg(board: Board, crop?: { x: number; y: number; width: number; height: number }): Promise<{ svg: string; width: number; height: number }> {
+  const bounds = crop ? { minX: crop.x, minY: crop.y, width: crop.width, height: crop.height } : computeBounds(board.items);
+  const pad = crop ? 0 : 64;
+  const width = crop ? Math.ceil(crop.width) : Math.max(800, Math.ceil(bounds.width + pad * 2));
+  const height = crop ? Math.ceil(crop.height) : Math.max(600, Math.ceil(bounds.height + pad * 2));
 
   const sorted = [...board.items].sort((a, b) => (a.zIndex ?? 0) - (b.zIndex ?? 0));
   const itemMap = new Map<string, BoardItem>(board.items.map((i) => [i.id, i]));
@@ -236,22 +238,64 @@ export async function exportBoardAsSvg(board: Board): Promise<void> {
   downloadBlob(new Blob([svg], { type: "image/svg+xml" }), `${safeFilename(board.title)}.svg`);
 }
 
-export async function exportBoardAsPng(board: Board): Promise<void> {
-  const { svg, width, height } = await buildSvg(board);
-  const img = new Image();
-  img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
-  await img.decode();
+/** Sharpest scale a browser canvas can still hold for an image of this size. */
+function pngScale(width: number, height: number): number {
+  return Math.min(3, 16000 / Math.max(width, height), Math.sqrt(120e6 / (width * height)));
+}
 
-  // 2x for sharpness, smaller for very large boards so nothing gets cut off.
-  const scale = Math.min(2, 8192 / Math.max(width, height));
+async function renderPng({ svg, width, height }: { svg: string; width: number; height: number }, scale: number): Promise<Blob> {
+  // The SVG is drawn at the target size, so text and lines stay sharp.
+  const sized = svg.replace(`width="${width}" height="${height}"`, `width="${Math.round(width * scale)}" height="${Math.round(height * scale)}"`);
+  const img = new Image();
+  img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(sized)}`;
+  await img.decode();
   const canvas = document.createElement("canvas");
   canvas.width = Math.round(width * scale);
   canvas.height = Math.round(height * scale);
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  canvas.getContext("2d")!.drawImage(img, 0, 0, canvas.width, canvas.height);
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+  canvas.width = canvas.height = 0;
+  if (!blob) throw new Error("The image is too large for this browser");
+  return blob;
+}
 
-  canvas.toBlob((blob) => {
-    if (blob) downloadBlob(blob, `${safeFilename(board.title)}.png`);
+/** One screen: the frame and what lies on it. */
+function buildScreenSvg(board: Board, frame: FrameItem) {
+  const items = board.items.filter((i) => {
+    if (i.id === frame.id) return true;
+    if (i.type === "frame" || i.type === "connector") return false;
+    if (i.frameId) return i.frameId === frame.id;
+    const cx = i.x + i.width / 2;
+    const cy = i.y + i.height / 2;
+    return cx >= frame.x && cx <= frame.x + frame.width && cy >= frame.y && cy <= frame.y + frame.height;
   });
+  const ids = new Set(items.map((i) => i.id));
+  const arrows = board.items.filter((i) => i.type === "connector" && ids.has(i.fromId ?? "") && ids.has(i.toId ?? ""));
+  return buildSvg({ ...board, items: [...items, ...arrows] }, frame);
+}
+
+/** The selected screen if there is one, else the whole board. */
+export async function exportBoardAsPng(board: Board, selectedIds: string[] = []): Promise<void> {
+  const selected = board.items.find((i) => selectedIds.includes(i.id));
+  const frameId = selected?.type === "frame" ? selected.id : selected?.frameId;
+  const frame = board.items.find((i): i is FrameItem => i.type === "frame" && i.id === frameId);
+  const picture = frame ? await buildScreenSvg(board, frame) : await buildSvg(board);
+  const blob = await renderPng(picture, pngScale(picture.width, picture.height));
+  downloadBlob(blob, `${safeFilename(frame ? frame.title : board.title)}.png`);
+}
+
+/** Every screen as its own HD PNG, together in one ZIP. */
+export async function exportScreensAsZip(board: Board, onProgress: (done: number, total: number) => void): Promise<void> {
+  const frames = board.items
+    .filter((i): i is FrameItem => i.type === "frame")
+    .sort((a, b) => a.title.localeCompare(b.title, undefined, { numeric: true }));
+  const files: ZipFile[] = [];
+  for (const frame of frames) {
+    onProgress(files.length + 1, frames.length);
+    const picture = await buildScreenSvg(board, frame);
+    const blob = await renderPng(picture, Math.min(2, pngScale(picture.width, picture.height)));
+    const number = String(files.length + 1).padStart(3, "0");
+    files.push({ name: `${number}-${safeFilename(frame.title)}.png`, data: new Uint8Array(await blob.arrayBuffer()) });
+  }
+  downloadBlob(makeZip(files), `${safeFilename(board.title)}-screens.zip`);
 }
