@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowUpRight,
   CreditCard,
@@ -82,6 +82,17 @@ export function LeftToolbar({
 }: LeftToolbarProps) {
   const [openMenu, setOpenMenu] = useState<"templates" | "sticky" | "shape" | "connector" | "pen" | null>(null);
   const imgInputRef = useRef<HTMLInputElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  // The line style menu gets out of the way as soon as drawing starts on the board.
+  useEffect(() => {
+    if (openMenu !== "connector") return;
+    const close = (e: PointerEvent) => {
+      if (!rootRef.current?.contains(e.target as Node)) setOpenMenu(null);
+    };
+    window.addEventListener("pointerdown", close, true);
+    return () => window.removeEventListener("pointerdown", close, true);
+  }, [openMenu]);
 
   const chooseTool = (next: ToolMode, menu?: typeof openMenu) => {
     onSelectTool(next);
@@ -90,6 +101,7 @@ export function LeftToolbar({
 
   return (
     <div
+      ref={rootRef}
       style={{
         position: "fixed",
         left: 14,

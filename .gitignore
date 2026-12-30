@@ -5,3 +5,4 @@ dist-server/
 data/boards.json.bak
 data/boards.corrupt.*.json
 .DS_Store
+data/users/

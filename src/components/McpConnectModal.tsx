@@ -5,8 +5,9 @@ import type { McpActivityEntry } from "../../shared/types";
 interface McpInfoPayload {
   httpUrl: string;
   activeBoardId: string;
-  workspaceDir: string;
-  stdioCommand: {
+  remote?: boolean;
+  workspaceDir?: string;
+  stdioCommand?: {
     command: string;
     args: string[];
     env: Record<string, string>;
@@ -78,7 +79,17 @@ Inspect this codebase's files/architecture and use the draw_diagram tool (with l
 
   const copyText = async (key: string, text: string) => {
     try {
-      await navigator.clipboard.writeText(text);
+      if (navigator.clipboard) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        // Pages opened by IP address over http have no clipboard API.
+        const area = document.createElement("textarea");
+        area.value = text;
+        document.body.appendChild(area);
+        area.select();
+        document.execCommand("copy");
+        area.remove();
+      }
       setCopiedKey(key);
       setTimeout(() => setCopiedKey(null), 1800);
     } catch {
@@ -91,7 +102,7 @@ Inspect this codebase's files/architecture and use the draw_diagram tool (with l
     setTestResult(null);
     try {
       // 1. Initialize Streamable HTTP MCP session
-      const initRes = await fetch("/mcp", {
+      const initRes = await fetch(`/mcp${new URL(httpUrl).search}`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -115,14 +126,14 @@ Inspect this codebase's files/architecture and use the draw_diagram tool (with l
       };
       if (sessionId) headers["Mcp-Session-Id"] = sessionId;
 
-      await fetch("/mcp", {
+      await fetch(`/mcp${new URL(httpUrl).search}`, {
         method: "POST",
         headers,
         body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
       });
 
       // 2. Call draw_diagram tool via MCP!
-      const callRes = await fetch("/mcp", {
+      const callRes = await fetch(`/mcp${new URL(httpUrl).search}`, {
         method: "POST",
         headers,
         body: JSON.stringify({
@@ -284,17 +295,19 @@ Inspect this codebase's files/architecture and use the draw_diagram tool (with l
             >
               <Wifi size={14} /> Streamable HTTP (Any AI)
             </button>
-            <button
-              className="flowlab-secondary-btn"
-              style={{
-                background: tab === "stdio" ? "#eef2ff" : "#fff",
-                borderColor: tab === "stdio" ? "#3859ff" : "#e0e2e8",
-                color: tab === "stdio" ? "#3859ff" : "#1c1c1e",
-              }}
-              onClick={() => setTab("stdio")}
-            >
-              <Terminal size={14} /> Stdio Bridge (Local CLI)
-            </button>
+            {!info?.remote && (
+              <button
+                className="flowlab-secondary-btn"
+                style={{
+                  background: tab === "stdio" ? "#eef2ff" : "#fff",
+                  borderColor: tab === "stdio" ? "#3859ff" : "#e0e2e8",
+                  color: tab === "stdio" ? "#3859ff" : "#1c1c1e",
+                }}
+                onClick={() => setTab("stdio")}
+              >
+                <Terminal size={14} /> Stdio Bridge (Local CLI)
+              </button>
+            )}
             <button
               className="flowlab-secondary-btn"
               style={{

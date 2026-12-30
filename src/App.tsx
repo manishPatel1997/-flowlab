@@ -120,7 +120,7 @@ export function App() {
     const bounds = computeBounds(items);
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const scale = Math.max(0.2, Math.min(1.25, Math.min((vw - padding * 2) / bounds.width, (vh - padding * 2) / bounds.height)));
+    const scale = Math.max(0.02, Math.min(1.25, Math.min((vw - padding * 2) / bounds.width, (vh - padding * 2) / bounds.height)));
     setViewport({
       zoom: scale,
       x: (vw - bounds.width * scale) / 2 - bounds.minX * scale,

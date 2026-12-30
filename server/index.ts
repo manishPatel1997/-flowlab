@@ -10,62 +10,90 @@ import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import type { CollaboratorPresence, Point } from "../shared/types.js";
 import { BoardStore, resolveProjectRoot, type DrawDiagramInput } from "./store.js";
 import { createflowlabMcpServer, type BoardOperations } from "./mcp.js";
-import { isAllowedRequest } from "./security.js";
+import { isAllowedRequest, isFromThisComputer, LAN_MODE, lanAddresses } from "./security.js";
 import { applyPatch, type BoardPatch } from "../shared/merge.js";
+import { Spaces } from "./spaces.js";
 
 const PORT = Number(process.env.PORT || 3001);
-const store = new BoardStore();
+const mainStore = new BoardStore();
 
-const ops: BoardOperations = {
-  async listBoards() {
-    return { activeBoardId: store.getActiveBoardId(), boards: store.listBoards() };
-  },
-  async getBoard(boardId?: string) {
-    return store.getBoard(boardId);
-  },
-  async createBoard(input) {
-    return store.createBoard(input);
-  },
-  async setActiveBoard(boardId: string) {
-    return store.setActiveBoard(boardId);
-  },
-  async clearBoard(boardId?: string, frameId?: string) {
-    return store.clearBoard(boardId, frameId, "ai");
-  },
-  async addItems(boardId, items, tool, summary) {
-    return store.addItems(boardId, items, "ai", tool, summary);
-  },
-  async updateItems(boardId, patches, tool) {
-    return store.updateItems(boardId, patches, "ai", tool);
-  },
-  async deleteItems(boardId, ids, tool) {
-    return store.deleteItems(boardId, ids, "ai", tool);
-  },
-  async groupItems(boardId, ids) {
-    return store.groupItems(boardId, ids, "ai");
-  },
-  async ungroupItems(boardId, ids) {
-    return store.ungroupItems(boardId, ids, "ai");
-  },
-  async resolveComment(boardId, commentId, resolved, reply) {
-    return store.resolveComment(boardId, commentId, resolved, reply, "ai");
-  },
-  async drawDiagram(boardId, input, _tool) {
-    return store.drawDiagram(boardId, input, "ai");
-  },
-  async focusViewport(boardId, itemIds, padding) {
-    store.focusViewport(boardId, itemIds, padding);
-  },
-  async recordActivity(tool, boardId, summary) {
-    store.recordActivity(tool, boardId, summary);
-  },
-};
+/** What the AI tools may do, always on one user's boards. */
+function opsFor(store: BoardStore): BoardOperations {
+  return {
+    async listBoards() {
+      return { activeBoardId: store.getActiveBoardId(), boards: store.listBoards() };
+    },
+    async getBoard(boardId?: string) {
+      return store.getBoard(boardId);
+    },
+    async createBoard(input) {
+      return store.createBoard(input);
+    },
+    async setActiveBoard(boardId: string) {
+      return store.setActiveBoard(boardId);
+    },
+    async clearBoard(boardId?: string, frameId?: string) {
+      return store.clearBoard(boardId, frameId, "ai");
+    },
+    async addItems(boardId, items, tool, summary) {
+      return store.addItems(boardId, items, "ai", tool, summary);
+    },
+    async updateItems(boardId, patches, tool) {
+      return store.updateItems(boardId, patches, "ai", tool);
+    },
+    async deleteItems(boardId, ids, tool) {
+      return store.deleteItems(boardId, ids, "ai", tool);
+    },
+    async groupItems(boardId, ids) {
+      return store.groupItems(boardId, ids, "ai");
+    },
+    async ungroupItems(boardId, ids) {
+      return store.ungroupItems(boardId, ids, "ai");
+    },
+    async resolveComment(boardId, commentId, resolved, reply) {
+      return store.resolveComment(boardId, commentId, resolved, reply, "ai");
+    },
+    async drawDiagram(boardId, input, _tool) {
+      return store.drawDiagram(boardId, input, "ai");
+    },
+    async focusViewport(boardId, itemIds, padding) {
+      store.focusViewport(boardId, itemIds, padding);
+    },
+    async recordActivity(tool, boardId, summary) {
+      store.recordActivity(tool, boardId, summary);
+    },
+  };
+}
 
 const app = express();
 app.use((req, res, next) => {
   if (!isAllowedRequest(req, PORT)) {
     res.status(403).json({ error: "Forbidden: this whiteboard only accepts local requests" });
     return;
+  }
+  const path = req.path.toLowerCase();
+  // The stdio bridge's log belongs to this computer alone.
+  if (path.startsWith("/api/mcp-activity") && !isFromThisComputer(req)) {
+    res.status(403).json({ error: "Only the computer running the whiteboard can do this" });
+    return;
+  }
+  if (path.startsWith("/mcp")) {
+    const own = spaces.storeForMcp(req);
+    if (!own) {
+      res.status(401).json({ error: "Copy your own MCP link from 'AI / MCP Connect' on the whiteboard" });
+      return;
+    }
+    res.locals.store = own;
+  } else {
+    spaces.remember(req, res);
+    if (path.startsWith("/api") || path.startsWith("/uploads")) {
+      const own = spaces.storeFor(req);
+      if (!own) {
+        res.status(401).json({ error: "Open the whiteboard page first" });
+        return;
+      }
+      res.locals.store = own;
+    }
   }
   next();
 });
@@ -79,19 +107,26 @@ app.use(express.json({ limit: "20mb" }));
 
 // Serve locally uploaded board images
 // Uploads are user content: sandbox them so a script inside an SVG cannot run on this origin.
-app.use(
-  "/uploads",
-  express.static(store.uploadsDir, {
-    setHeaders: (res) => {
-      res.setHeader("Content-Security-Policy", "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox");
-      res.setHeader("X-Content-Type-Options", "nosniff");
-    },
-  }),
-);
+const uploadServers = new Map<string, ReturnType<typeof express.static>>();
+app.use("/uploads", (req, res, next) => {
+  const dir = (res.locals.store as BoardStore).uploadsDir;
+  let serve = uploadServers.get(dir);
+  if (!serve) {
+    serve = express.static(dir, {
+      setHeaders: (r) => {
+        r.setHeader("Content-Security-Policy", "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox");
+        r.setHeader("X-Content-Type-Options", "nosniff");
+      },
+    });
+    uploadServers.set(dir, serve);
+  }
+  serve(req, res, next);
+});
 
 // --- REST API for UI, Local Uploads & External Stdio Bridge ---
 
 app.get("/api/health", (_req, res) => {
+  const store = res.locals.store as BoardStore;
   res.json({
     ok: true,
     local: true,
@@ -103,6 +138,7 @@ app.get("/api/health", (_req, res) => {
 });
 
 app.post("/api/uploads", (req, res) => {
+  const store = res.locals.store as BoardStore;
   try {
     const { filename, dataUrl } = (req.body ?? {}) as { filename?: string; dataUrl?: string };
     if (!dataUrl || typeof dataUrl !== "string") {
@@ -139,9 +175,16 @@ app.post("/api/uploads", (req, res) => {
 });
 
 app.get("/api/mcp-info", (req, res) => {
+  const store = res.locals.store as BoardStore;
   const host = req.headers.host || `localhost:${PORT}`;
   const protocol = req.protocol || "http";
-  const httpUrl = `${protocol}://${host}/mcp`;
+  const linkId = spaces.linkId(req);
+  const httpUrl = `${protocol}://${host}/mcp${linkId ? `?user=${linkId}` : ""}`;
+  // Another device gets its link only: the stdio command and folders are this computer's.
+  if (!isFromThisComputer(req)) {
+    res.json({ httpUrl, activeBoardId: store.getActiveBoardId(), remote: true, recentActivity: store.getRecentActivity() });
+    return;
+  }
   const workspaceDir = resolveProjectRoot();
   const stdioDist = path.join(workspaceDir, "dist-server", "server", "mcp-stdio.js");
   const hasDist = fs.existsSync(stdioDist);
@@ -162,10 +205,12 @@ app.get("/api/mcp-info", (req, res) => {
 });
 
 app.get("/api/boards", (_req, res) => {
+  const store = res.locals.store as BoardStore;
   res.json({ activeBoardId: store.getActiveBoardId(), boards: store.listBoards() });
 });
 
 app.post("/api/boards", (req, res) => {
+  const store = res.locals.store as BoardStore;
   try {
     const board = store.createBoard(req.body ?? { title: "Untitled Board" });
     res.status(201).json(board);
@@ -175,6 +220,7 @@ app.post("/api/boards", (req, res) => {
 });
 
 app.get("/api/boards/:id", (req, res) => {
+  const store = res.locals.store as BoardStore;
   try {
     const id = req.params.id === "active" ? undefined : req.params.id;
     res.json(store.getBoard(id));
@@ -184,6 +230,7 @@ app.get("/api/boards/:id", (req, res) => {
 });
 
 app.post("/api/boards/:id/activate", (req, res) => {
+  const store = res.locals.store as BoardStore;
   try {
     res.json(store.setActiveBoard(req.params.id));
   } catch (err) {
@@ -192,6 +239,7 @@ app.post("/api/boards/:id/activate", (req, res) => {
 });
 
 app.patch("/api/boards/:id", (req, res) => {
+  const store = res.locals.store as BoardStore;
   try {
     res.json(store.updateBoardMeta(req.params.id, req.body ?? {}, "user"));
   } catch (err) {
@@ -200,6 +248,7 @@ app.patch("/api/boards/:id", (req, res) => {
 });
 
 app.patch("/api/boards/:id/items", (req, res) => {
+  const store = res.locals.store as BoardStore;
   try {
     const targetId = req.params.id === "active" ? undefined : req.params.id;
     if (Array.isArray(req.body?.patches)) {
@@ -228,6 +277,7 @@ app.patch("/api/boards/:id/items", (req, res) => {
 });
 
 app.post("/api/boards/:id/items", (req, res) => {
+  const store = res.locals.store as BoardStore;
   try {
     const source = (req.body?.source as "user" | "ai") ?? "ai";
     const tool = (req.body?.tool as string) ?? "api";
@@ -240,6 +290,7 @@ app.post("/api/boards/:id/items", (req, res) => {
 });
 
 app.delete("/api/boards/:id/items", (req, res) => {
+  const store = res.locals.store as BoardStore;
   try {
     const ids = Array.isArray(req.body?.ids) ? (req.body.ids as string[]) : [];
     res.json(
@@ -256,6 +307,7 @@ app.delete("/api/boards/:id/items", (req, res) => {
 });
 
 app.post("/api/boards/:id/group", (req, res) => {
+  const store = res.locals.store as BoardStore;
   try {
     const ids = Array.isArray(req.body?.ids) ? (req.body.ids as string[]) : [];
     if (req.body?.ungroup) {
@@ -269,6 +321,7 @@ app.post("/api/boards/:id/group", (req, res) => {
 });
 
 app.post("/api/boards/:id/comments/:commentId", (req, res) => {
+  const store = res.locals.store as BoardStore;
   try {
     const { resolved, reply } = req.body ?? {};
     res.json(
@@ -286,6 +339,7 @@ app.post("/api/boards/:id/comments/:commentId", (req, res) => {
 });
 
 app.post("/api/boards/:id/clear", (req, res) => {
+  const store = res.locals.store as BoardStore;
   try {
     res.json(
       store.clearBoard(
@@ -300,6 +354,7 @@ app.post("/api/boards/:id/clear", (req, res) => {
 });
 
 app.post("/api/boards/:id/diagram", (req, res) => {
+  const store = res.locals.store as BoardStore;
   try {
     const input = req.body as DrawDiagramInput;
     res.status(201).json(store.drawDiagram(req.params.id === "active" ? undefined : req.params.id, input, "ai"));
@@ -309,6 +364,7 @@ app.post("/api/boards/:id/diagram", (req, res) => {
 });
 
 app.post("/api/boards/:id/focus", (req, res) => {
+  const store = res.locals.store as BoardStore;
   try {
     store.focusViewport(
       req.params.id === "active" ? undefined : req.params.id,
@@ -322,12 +378,14 @@ app.post("/api/boards/:id/focus", (req, res) => {
 });
 
 app.post("/api/mcp-activity", (req, res) => {
+  const store = res.locals.store as BoardStore;
   const { tool, boardId, summary } = req.body ?? {};
   const entry = store.recordActivity(String(tool || "mcp"), String(boardId || store.getActiveBoardId()), String(summary || ""));
   res.json(entry);
 });
 
 app.delete("/api/boards/:id", (req, res) => {
+  const store = res.locals.store as BoardStore;
   try {
     res.json(store.deleteBoard(req.params.id));
   } catch (err) {
@@ -336,24 +394,32 @@ app.delete("/api/boards/:id", (req, res) => {
 });
 
 // --- Streamable HTTP MCP Endpoint (/mcp) ---
-const mcpSessions = new Map<string, { transport: StreamableHTTPServerTransport; closeServer: () => Promise<void> }>();
+const mcpSessions = new Map<string, { store: BoardStore; transport: StreamableHTTPServerTransport; closeServer: () => Promise<void> }>();
+
+/** A session, only for the user who opened it. */
+function sessionOf(res: Response, id: string | undefined) {
+  const session = id ? mcpSessions.get(id) : undefined;
+  return session && session.store === res.locals.store ? session : undefined;
+}
 
 app.post("/mcp", async (req: Request, res: Response) => {
   try {
     const sessionIdHeader = req.headers["mcp-session-id"];
     const sessionId = Array.isArray(sessionIdHeader) ? sessionIdHeader[0] : sessionIdHeader;
 
-    if (sessionId && mcpSessions.has(sessionId)) {
-      await mcpSessions.get(sessionId)!.transport.handleRequest(req, res, req.body);
+    const store = res.locals.store as BoardStore;
+    if (sessionOf(res, sessionId)) {
+      await sessionOf(res, sessionId)!.transport.handleRequest(req, res, req.body);
       return;
     }
 
     if (!sessionId && isInitializeRequest(req.body)) {
-      const server = createflowlabMcpServer(ops);
+      const server = createflowlabMcpServer(opsFor(store));
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => randomUUID(),
         onsessioninitialized: (sid) => {
           mcpSessions.set(sid, {
+            store,
             transport,
             closeServer: () => server.close(),
           });
@@ -369,7 +435,7 @@ app.post("/mcp", async (req: Request, res: Response) => {
       return;
     }
 
-    if (sessionId && !mcpSessions.has(sessionId)) {
+    if (sessionId) {
       res.status(404).json({
         jsonrpc: "2.0",
         error: { code: -32001, message: "MCP session not found" },
@@ -378,7 +444,7 @@ app.post("/mcp", async (req: Request, res: Response) => {
       return;
     }
 
-    const server = createflowlabMcpServer(ops);
+    const server = createflowlabMcpServer(opsFor(store));
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     res.on("close", () => {
       void transport.close();
@@ -401,24 +467,24 @@ app.post("/mcp", async (req: Request, res: Response) => {
 app.get("/mcp", async (req: Request, res: Response) => {
   const sessionIdHeader = req.headers["mcp-session-id"];
   const sessionId = Array.isArray(sessionIdHeader) ? sessionIdHeader[0] : sessionIdHeader;
-  if (!sessionId || !mcpSessions.has(sessionId)) {
+  if (!sessionOf(res, sessionId)) {
     res.status(400).json({ error: "Invalid or missing Mcp-Session-Id header" });
     return;
   }
-  await mcpSessions.get(sessionId)!.transport.handleRequest(req, res);
+  await sessionOf(res, sessionId)!.transport.handleRequest(req, res);
 });
 
 app.delete("/mcp", async (req: Request, res: Response) => {
   const sessionIdHeader = req.headers["mcp-session-id"];
   const sessionId = Array.isArray(sessionIdHeader) ? sessionIdHeader[0] : sessionIdHeader;
-  if (!sessionId || !mcpSessions.has(sessionId)) {
+  if (!sessionOf(res, sessionId)) {
     res.status(404).json({ error: "Session not found" });
     return;
   }
-  const session = mcpSessions.get(sessionId)!;
+  const session = sessionOf(res, sessionId)!;
   await session.transport.handleRequest(req, res);
   await session.closeServer();
-  mcpSessions.delete(sessionId);
+  mcpSessions.delete(sessionId!);
 });
 
 // Serve built frontend in production if dist/ exists
@@ -441,7 +507,7 @@ const serverV6 = http.createServer(app);
 const wss = new WebSocketServer({
   noServer: true,
   path: "/ws",
-  verifyClient: ({ req }: { req: http.IncomingMessage }) => isAllowedRequest(req, PORT),
+  verifyClient: ({ req }: { req: http.IncomingMessage }) => isAllowedRequest(req, PORT) && spaces.storeFor(req) !== null,
 });
 for (const s of [server, serverV6]) {
   s.on("upgrade", (req, socket, head) => {
@@ -450,61 +516,72 @@ for (const s of [server, serverV6]) {
 }
 const PRESENCE_COLORS = ["#3859ff", "#16a34a", "#d97706", "#9333ea", "#db2777", "#0f766e"];
 const presenceMap = new Map<WebSocket, CollaboratorPresence>();
+const clientStores = new Map<WebSocket, BoardStore>();
 let clientCounter = 1;
 
-function broadcast(payload: unknown): void {
+function broadcast(store: BoardStore, payload: unknown): void {
   const json = JSON.stringify(payload);
   for (const client of wss.clients) {
-    if (client.readyState === WebSocket.OPEN) {
+    if (client.readyState === WebSocket.OPEN && clientStores.get(client) === store) {
       client.send(json);
     }
   }
 }
 
-function broadcastPresence(): void {
-  broadcast({
+function presenceOf(store: BoardStore): CollaboratorPresence[] {
+  return [...presenceMap].filter(([ws]) => clientStores.get(ws) === store).map(([, p]) => p);
+}
+
+function broadcastPresence(store: BoardStore): void {
+  broadcast(store, {
     type: "presence:list",
-    presence: [...presenceMap.values()],
+    presence: presenceOf(store),
   });
 }
 
-store.subscribe((event) => {
-  if (event.type === "board:updated" && event.board) {
-    broadcast({
-      type: "board:updated",
-      board: event.board,
-      source: event.source ?? "user",
-      tool: event.tool,
-      summary: event.summary,
-      senderClientId: event.senderClientId,
-    });
-  } else if (event.type === "boards:list") {
-    broadcast({
-      type: "boards:list",
-      boards: store.listBoards(),
-      activeBoardId: store.getActiveBoardId(),
-    });
-  } else if (event.type === "viewport:focus") {
-    broadcast({
-      type: "viewport:focus",
-      boardId: event.boardId,
-      itemIds: event.itemIds,
-      padding: event.padding,
-    });
-  } else if (event.type === "mcp:activity" && event.entry) {
-    broadcast({
-      type: "mcp:activity",
-      entry: event.entry,
-    });
-  } else if (event.type === "timer:updated" && event.timer) {
-    broadcast({
-      type: "timer:updated",
-      timer: event.timer,
-    });
-  }
-});
+function watch(store: BoardStore): void {
+  store.subscribe((event) => {
+    if (event.type === "board:updated" && event.board) {
+      broadcast(store, {
+        type: "board:updated",
+        board: event.board,
+        source: event.source ?? "user",
+        tool: event.tool,
+        summary: event.summary,
+        senderClientId: event.senderClientId,
+      });
+    } else if (event.type === "boards:list") {
+      broadcast(store, {
+        type: "boards:list",
+        boards: store.listBoards(),
+        activeBoardId: store.getActiveBoardId(),
+      });
+    } else if (event.type === "viewport:focus") {
+      broadcast(store, {
+        type: "viewport:focus",
+        boardId: event.boardId,
+        itemIds: event.itemIds,
+        padding: event.padding,
+      });
+    } else if (event.type === "mcp:activity" && event.entry) {
+      broadcast(store, {
+        type: "mcp:activity",
+        entry: event.entry,
+      });
+    } else if (event.type === "timer:updated" && event.timer) {
+      broadcast(store, {
+        type: "timer:updated",
+        timer: event.timer,
+      });
+    }
+  });
+}
 
-wss.on("connection", (ws) => {
+const spaces: Spaces = new Spaces(mainStore, watch);
+
+wss.on("connection", (ws, req: http.IncomingMessage) => {
+  const store = spaces.storeFor(req)!;
+  clientStores.set(ws, store);
   const activeBoardId = store.getActiveBoardId();
   const idx = clientCounter++;
   const clientPresence: CollaboratorPresence = {
@@ -523,12 +600,12 @@ wss.on("connection", (ws) => {
       activeBoardId,
       board: store.getBoard(activeBoardId),
       recentActivity: store.getRecentActivity(),
-      presence: [...presenceMap.values()],
+      presence: presenceOf(store),
       timer: store.getTimerState(),
       dataDir: store.dataDir,
     }),
   );
-  broadcastPresence();
+  broadcastPresence(store);
 
   ws.on("message", (raw) => {
     try {
@@ -548,7 +625,7 @@ wss.on("connection", (ws) => {
           if (msg.boardId !== undefined) cur.boardId = msg.boardId;
           if (msg.cursor !== undefined) cur.cursor = msg.cursor;
           if (msg.viewport !== undefined) cur.viewport = msg.viewport;
-          broadcastPresence();
+          broadcastPresence(store);
         }
       } else if (msg.type === "timer:control" && msg.action) {
         store.controlTimer(msg.action, msg.durationSec);
@@ -560,23 +637,28 @@ wss.on("connection", (ws) => {
 
   ws.on("close", () => {
     presenceMap.delete(ws);
-    broadcastPresence();
+    clientStores.delete(ws);
+    broadcastPresence(store);
   });
 });
 
 serverV6.on("error", (err) => console.warn(`IPv6 loopback not available: ${err.message}`));
 serverV6.listen(PORT, "::1");
 
-// Loopback only: other devices on the network cannot reach the whiteboard.
-server.listen(PORT, "127.0.0.1", () => {
+// Loopback only, unless --lan was asked for.
+server.listen(PORT, LAN_MODE ? "0.0.0.0" : "127.0.0.1", () => {
   console.log(`Flowlab Server (100% Local) listening on http://localhost:${PORT}`);
-  console.log(`Local persistent storage: ${store.dataDir}`);
+  if (LAN_MODE) {
+    console.log("Sharing on your network. Each device on it gets its own separate boards:");
+    for (const address of lanAddresses()) console.log(`  http://${address}:${PORT}`);
+  }
+  console.log(`Local persistent storage: ${mainStore.dataDir}`);
   console.log(`MCP Streamable HTTP endpoint ready at http://localhost:${PORT}/mcp`);
 });
 
 const shutdown = () => {
   try {
-    store.flushSync();
+    spaces.flushSync();
   } finally {
     process.exit(0);
   }

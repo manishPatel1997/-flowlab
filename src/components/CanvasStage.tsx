@@ -69,6 +69,39 @@ function pointsToSvgPath(points: Point[]): string {
   return d;
 }
 
+/** Below this zoom even large text is under 4px on screen. */
+const LOW_DETAIL_ZOOM = 0.2;
+
+function lowDetailStyle(item: BoardItem): React.CSSProperties {
+  const color =
+    item.type === "sticky"
+      ? item.color
+      : item.type === "shape"
+        ? item.fill
+        : item.type === "frame"
+          ? item.fill || "#ffffff"
+          : item.type === "text"
+            ? "rgba(28, 28, 30, 0.22)"
+            : item.type === "image"
+              ? "#cbd5e1"
+              : "#ffffff";
+  const border = item.type === "frame" ? item.borderColor || "#c7cad5" : item.type === "shape" && item.strokeWidth ? item.stroke : "transparent";
+  // A text line becomes a thin bar, so a screen still reads as a screen.
+  const bar = item.type === "text" ? item.height * 0.25 : 0;
+  return {
+    position: "absolute",
+    left: item.x,
+    top: item.y + bar,
+    width: item.width,
+    height: item.height - bar * 2,
+    boxSizing: "border-box",
+    background: color,
+    border: `${item.type === "frame" ? 8 : 3}px solid ${border}`,
+    borderRadius: item.type === "shape" && item.shapeKind === "circle" ? "50%" : 6,
+    transform: item.rotation ? `rotate(${item.rotation}deg)` : undefined,
+  };
+}
+
 export function CanvasStage({
   board,
   tool,
@@ -142,6 +175,32 @@ export function CanvasStage({
     [board.items],
   );
 
+  // Only what is on or near the screen is drawn: large boards have thousands of items,
+  // and rebuilding all of them on every zoom or pan step makes the canvas lag.
+  const view = {
+    left: (-viewport.x - window.innerWidth / 2) / viewport.zoom,
+    top: (-viewport.y - window.innerHeight / 2) / viewport.zoom,
+    right: (-viewport.x + window.innerWidth * 1.5) / viewport.zoom,
+    bottom: (-viewport.y + window.innerHeight * 1.5) / viewport.zoom,
+  };
+  const inView = (x1: number, y1: number, x2: number, y2: number) =>
+    x2 >= view.left && x1 <= view.right && y2 >= view.top && y1 <= view.bottom;
+  const shownItems = sortedItems.filter((item) => {
+    // Whatever is being worked on stays, even when it is off screen.
+    if (selectedSet.has(item.id) || item.id === editingId || item.id === openCommentId || item.id === draftConnector?.fromId) return true;
+    if (item.type === "connector") {
+      const { start, end } = resolveConnectorEndpoints(item, itemMap);
+      const bend = 200; // curves and corners can reach past the two ends
+      return inView(Math.min(start.x, end.x) - bend, Math.min(start.y, end.y) - bend, Math.max(start.x, end.x) + bend, Math.max(start.y, end.y) + bend);
+    }
+    const reach = item.rotation ? Math.max(item.width, item.height) : 60;
+    return inView(item.x - reach, item.y - reach, item.x + item.width + reach, item.y + item.height + reach);
+  });
+
+  // Far out, text and details are too small to read, but painting all of them on every
+  // zoom step is what makes a large board lag. Items are then drawn as plain boxes.
+  const lowDetail = viewport.zoom < LOW_DETAIL_ZOOM;
+
   // Native non-passive wheel listener for smooth cursor-centered zoom
   const viewportRef = useRef(viewport);
   viewportRef.current = viewport;
@@ -170,7 +229,7 @@ export function CanvasStage({
       }
 
       const zoomFactor = e.deltaY < 0 ? 1.1 : 1 / 1.1;
-      const nextZoom = Math.max(0.15, Math.min(3.5, vp.zoom * zoomFactor));
+      const nextZoom = Math.max(0.02, Math.min(3.5, vp.zoom * zoomFactor));
       const wx = (lx - vp.x) / vp.zoom;
       const wy = (ly - vp.y) / vp.zoom;
 
@@ -244,43 +303,40 @@ export function CanvasStage({
     };
   };
 
-  const findSnapTarget = (worldPt: Point, excludeId?: string): { item: BoardItem; side: Exclude<AnchorSide, "auto" | "center">; pt: Point } | null => {
+  /**
+   * What an arrow end would attach to. The smallest item under the pointer wins, so a
+   * button beats the panel behind it. Only a release on a port dot fixes the side;
+   * anywhere else on the item the side stays "auto" and faces the other end.
+   */
+  const findSnapTarget = (worldPt: Point, excludeId?: string): { item: BoardItem; side: AnchorSide; pt: Point } | null => {
     const sides: Array<Exclude<AnchorSide, "auto" | "center">> = ["top", "right", "bottom", "left"];
-    let best: { item: BoardItem; side: Exclude<AnchorSide, "auto" | "center">; pt: Point; d: number } | null = null;
-    for (const item of board.items) {
-      if (item.id === excludeId || item.type === "connector" || item.type === "pen" || item.type === "frame" || item.type === "comment") {
-        continue;
-      }
-      for (const side of sides) {
-        const pt = getAnchorPoint(item, side);
-        const d = Math.hypot(pt.x - worldPt.x, pt.y - worldPt.y);
-        if (d < 26 && (!best || d < best.d)) {
-          best = { item, side, pt, d };
-        }
-      }
-      if (
-        worldPt.x >= item.x &&
-        worldPt.x <= item.x + item.width &&
-        worldPt.y >= item.y &&
-        worldPt.y <= item.y + item.height
-      ) {
-        let nearestSide: Exclude<AnchorSide, "auto" | "center"> = "top";
-        let minD = Infinity;
-        for (const side of sides) {
-          const pt = getAnchorPoint(item, side);
-          const d = Math.hypot(pt.x - worldPt.x, pt.y - worldPt.y);
-          if (d < minD) {
-            minD = d;
-            nearestSide = side;
-          }
-        }
-        const pt = getAnchorPoint(item, nearestSide);
-        if (!best || minD < best.d) {
-          best = { item, side: nearestSide, pt, d: minD };
-        }
-      }
+    const reach = 12 / viewport.zoom; // the same distance on screen at every zoom level
+    const area = (item: BoardItem) => item.width * item.height;
+    // A whole screen (frame) is a target too, but not the one the arrow is leaving from.
+    const source = excludeId ? itemMap.get(excludeId) : undefined;
+    const targets = board.items.filter(
+      (item) =>
+        item.type !== "connector" && item.type !== "pen" && item.type !== "comment" && !(item.type === "frame" && source && isInsideFrame(source, item)),
+    );
+    const under = targets
+      .filter(
+        (item) =>
+          worldPt.x >= item.x - reach &&
+          worldPt.x <= item.x + item.width + reach &&
+          worldPt.y >= item.y - reach &&
+          worldPt.y <= item.y + item.height + reach,
+      )
+      .sort((a, b) => area(a) - area(b) || (b.zIndex ?? 0) - (a.zIndex ?? 0))[0];
+    if (!under || under.id === excludeId) return null;
+
+    let port: { side: AnchorSide; pt: Point; d: number } | null = null;
+    for (const side of sides) {
+      const pt = getAnchorPoint(under, side);
+      const d = Math.hypot(pt.x - worldPt.x, pt.y - worldPt.y);
+      // Small items keep a free middle, so "auto" can still be chosen.
+      if (d <= Math.min(reach, Math.min(under.width, under.height) * 0.4) && (!port || d < port.d)) port = { side, pt, d };
     }
-    return best ? { item: best.item, side: best.side, pt: best.pt } : null;
+    return port ? { item: under, side: port.side, pt: port.pt } : { item: under, side: "auto", pt: worldPt };
   };
 
   const startConnectorFromPort = (item: BoardItem, side: Exclude<AnchorSide, "auto" | "center">, e: React.PointerEvent) => {
@@ -294,6 +350,7 @@ export function CanvasStage({
       initialItems: board.items,
       movingIds: new Set(),
     };
+    e.currentTarget.setPointerCapture(e.pointerId);
     setDraftConnector({
       fromId: item.id,
       fromAnchor: side,
@@ -377,6 +434,7 @@ export function CanvasStage({
         initialItems: board.items,
         movingIds: new Set(),
       };
+      e.currentTarget.setPointerCapture(e.pointerId);
       setDraftConnector({
         fromId: snap?.item.id,
         fromAnchor: snap?.side ?? "auto",
@@ -439,7 +497,7 @@ export function CanvasStage({
       e.stopPropagation();
       const worldPt = toWorld(e.clientX, e.clientY);
       const snap = findSnapTarget(worldPt);
-      const start = snap ? snap.pt : getAnchorPoint(item, "right");
+      const start = snap ? snap.pt : worldPt;
       dragRef.current = {
         kind: "connector",
         startClient: { x: e.clientX, y: e.clientY },
@@ -448,9 +506,10 @@ export function CanvasStage({
         initialItems: board.items,
         movingIds: new Set(),
       };
+      e.currentTarget.setPointerCapture(e.pointerId);
       setDraftConnector({
-        fromId: item.id,
-        fromAnchor: snap?.side ?? "right",
+        fromId: snap?.item.id ?? item.id,
+        fromAnchor: snap?.side ?? "auto",
         start,
         end: start,
         toAnchor: "auto",
@@ -597,7 +656,9 @@ export function CanvasStage({
     }
 
     if (drag.kind === "connector-endpoint" && drag.endpointConnId && drag.endpointWhich) {
-      const snap = findSnapTarget(worldPt);
+      const moving = drag.initialItems.find((it) => it.id === drag.endpointConnId);
+      const otherEnd = moving?.type === "connector" ? (drag.endpointWhich === "start" ? moving.toId : moving.fromId) : undefined;
+      const snap = findSnapTarget(worldPt, otherEnd ?? undefined);
       const updated = drag.initialItems.map((it) => {
         if (it.id !== drag.endpointConnId || it.type !== "connector") return it;
         if (drag.endpointWhich === "start") {
@@ -765,7 +826,11 @@ export function CanvasStage({
 
     if (drag.kind === "connector" && draftConnector) {
       const dist = Math.hypot(draftConnector.end.x - draftConnector.start.x, draftConnector.end.y - draftConnector.start.y);
-      if (dist > 14 || (draftConnector.fromId && draftConnector.toId && draftConnector.fromId !== draftConnector.toId)) {
+      const source = draftConnector.fromId ? itemMap.get(draftConnector.fromId) : undefined;
+      const { end } = draftConnector;
+      const backOnSource =
+        !draftConnector.toId && !!source && end.x >= source.x && end.x <= source.x + source.width && end.y >= source.y && end.y <= source.y + source.height;
+      if (!backOnSource && (dist > 14 || (draftConnector.fromId && draftConnector.toId && draftConnector.fromId !== draftConnector.toId))) {
         const maxZ = board.items.reduce((m, i) => Math.max(m, i.zIndex ?? 0), 0);
         const conn: ConnectorItem = {
           id: uid("con"),
@@ -974,7 +1039,9 @@ export function CanvasStage({
     setCommentDraft("");
   };
 
-  const step = 28 * viewport.zoom;
+  // Far out, draw every 2nd, 4th... line so the background stays readable.
+  let step = 28 * viewport.zoom;
+  while (step < 14) step *= 2;
   const bgStyle: React.CSSProperties =
     board.background === "dots"
       ? {
@@ -1041,7 +1108,7 @@ export function CanvasStage({
           transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.zoom})`,
         }}
       >
-        {sortedItems.map((item) => {
+        {shownItems.map((item) => {
           if (item.type === "connector" || item.type === "pen") return null;
           const isSelected = selectedSet.has(item.id);
           const isEditing = editingId === item.id;
@@ -1054,6 +1121,16 @@ export function CanvasStage({
             selectedIds.length === 1 &&
             item.type !== "frame" &&
             item.type !== "comment";
+
+          if (lowDetail && !isSelected && !isEditing && item.type !== "comment") {
+            return (
+              <div
+                key={item.id}
+                onPointerDown={(e) => handleItemPointerDown(item, e)}
+                style={lowDetailStyle(item)}
+              />
+            );
+          }
 
           return (
             <div
@@ -1694,7 +1771,7 @@ export function CanvasStage({
             </marker>
           </defs>
 
-          {sortedItems
+          {shownItems
             .filter((i): i is PenItem => i.type === "pen")
             .map((pen) => (
               <path
@@ -1723,13 +1800,17 @@ export function CanvasStage({
             />
           )}
 
-          {sortedItems
+          {shownItems
             .filter((i): i is ConnectorItem => i.type === "connector")
             .map((conn) => {
               const { start, end, startSide, endSide } = resolveConnectorEndpoints(conn, itemMap);
               const { d, mid } = buildConnectorPath(start, end, conn.routeStyle, startSide, endSide);
               const isSelected = selectedSet.has(conn.id);
               const stroke = isSelected ? "#3859ff" : conn.stroke || "#1c1c1e";
+
+              if (lowDetail && !isSelected) {
+                return <path key={conn.id} d={d} fill="none" stroke={stroke} strokeWidth={conn.strokeWidth || 2} />;
+              }
 
               return (
                 <g key={conn.id}>
@@ -1791,6 +1872,7 @@ export function CanvasStage({
                             style={{ pointerEvents: "all", cursor: "grab" }}
                             onPointerDown={(e) => {
                               e.stopPropagation();
+                              e.currentTarget.setPointerCapture(e.pointerId);
                               dragRef.current = {
                                 kind: "connector-endpoint",
                                 startClient: { x: e.clientX, y: e.clientY },
@@ -1811,16 +1893,38 @@ export function CanvasStage({
               );
             })}
 
-          {draftConnector && (
-            <path
-              d={buildConnectorPath(draftConnector.start, draftConnector.end, routeStyle, draftConnector.fromAnchor, draftConnector.toAnchor).d}
-              fill="none"
-              stroke="#3859ff"
-              strokeWidth={2.2}
-              strokeDasharray="6 4"
-              markerEnd="url(#arrow-end)"
-            />
-          )}
+          {draftConnector &&
+            (() => {
+              const draft = {
+                type: "connector",
+                routeStyle,
+                fromId: draftConnector.fromId ?? null,
+                toId: draftConnector.toId ?? null,
+                fromAnchor: draftConnector.fromAnchor,
+                toAnchor: draftConnector.toAnchor,
+                startX: draftConnector.start.x,
+                startY: draftConnector.start.y,
+                endX: draftConnector.end.x,
+                endY: draftConnector.end.y,
+              } as ConnectorItem;
+              const { start, end, startSide, endSide } = resolveConnectorEndpoints(draft, itemMap);
+              const target = draft.toId ? itemMap.get(draft.toId) : undefined;
+              return (
+                <>
+                  {target && (
+                    <rect x={target.x - 4} y={target.y - 4} width={target.width + 8} height={target.height + 8} rx={8} fill="rgba(56, 89, 255, 0.08)" stroke="#3859ff" strokeWidth={2} />
+                  )}
+                  <path
+                    d={buildConnectorPath(start, end, routeStyle, startSide, endSide).d}
+                    fill="none"
+                    stroke="#3859ff"
+                    strokeWidth={2.2}
+                    strokeDasharray="6 4"
+                    markerEnd="url(#arrow-end)"
+                  />
+                </>
+              );
+            })()}
 
           {guides.vx !== undefined && <line x1={guides.vx} y1={-5000} x2={guides.vx} y2={5000} stroke="#3859ff" strokeWidth={1} strokeDasharray="4 4" />}
           {guides.hy !== undefined && <line x1={-5000} y1={guides.hy} x2={5000} y2={guides.hy} stroke="#3859ff" strokeWidth={1} strokeDasharray="4 4" />}

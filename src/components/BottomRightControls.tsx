@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { HelpCircle, Layers, Map as MapIcon, Maximize2, Minus, Plus, Presentation } from "lucide-react";
 import { computeBounds } from "../../shared/geometry";
 import type { BoardItem } from "../../shared/types";
@@ -30,7 +30,7 @@ export function BottomRightControls({
   const [showOutline, setShowOutline] = useState(false);
   const [showHelp, setShowHelp] = useState(false);
 
-  const bounds = computeBounds(items);
+  const bounds = useMemo(() => computeBounds(items), [items]);
   const pad = 160;
   const worldMinX = bounds.minX - pad;
   const worldMinY = bounds.minY - pad;
@@ -41,13 +41,49 @@ export function BottomRightControls({
   const mapH = 122;
   const scale = Math.min(mapW / worldW, mapH / worldH);
 
+  // The small rectangles change only when the board does, not on every zoom or pan.
+  const mapItems = useMemo(
+    () =>
+    items.map((item) => {
+      if (item.type === "connector") return null;
+      const rx = (item.x - worldMinX) * scale;
+      const ry = (item.y - worldMinY) * scale;
+      const rw = Math.max(3, item.width * scale);
+      const rh = Math.max(3, item.height * scale);
+      const fill =
+        item.type === "sticky"
+          ? item.color
+          : item.type === "frame"
+            ? "rgba(56, 89, 255, 0.08)"
+            : item.type === "shape"
+              ? item.fill
+              : item.type === "comment"
+                ? "#3859ff"
+                : "#94a3b8";
+      return (
+        <rect
+          key={item.id}
+          x={rx}
+          y={ry}
+          width={rw}
+          height={rh}
+          fill={fill}
+          stroke={item.type === "frame" ? "#3859ff" : "rgba(0,0,0,0.18)"}
+          strokeWidth={0.7}
+          rx={1.5}
+        />
+      );
+    }),
+    [items, worldMinX, worldMinY, scale],
+  );
+
   const viewWorldLeft = -viewport.x / viewport.zoom;
   const viewWorldTop = -viewport.y / viewport.zoom;
   const viewWorldW = window.innerWidth / viewport.zoom;
   const viewWorldH = window.innerHeight / viewport.zoom;
 
   const zoomAroundCenter = (factor: number) => {
-    const nextZoom = Math.max(0.15, Math.min(3.5, viewport.zoom * factor));
+    const nextZoom = Math.max(0.02, Math.min(3.5, viewport.zoom * factor));
     const cx = window.innerWidth / 2;
     const cy = window.innerHeight / 2;
     const worldX = (cx - viewport.x) / viewport.zoom;
@@ -182,36 +218,7 @@ export function BottomRightControls({
           }}
         >
           <svg width={mapW} height={mapH} style={{ background: "#f8f9fb", borderRadius: 7, display: "block" }}>
-            {items.map((item) => {
-              if (item.type === "connector") return null;
-              const rx = (item.x - worldMinX) * scale;
-              const ry = (item.y - worldMinY) * scale;
-              const rw = Math.max(3, item.width * scale);
-              const rh = Math.max(3, item.height * scale);
-              const fill =
-                item.type === "sticky"
-                  ? item.color
-                  : item.type === "frame"
-                    ? "rgba(56, 89, 255, 0.08)"
-                    : item.type === "shape"
-                      ? item.fill
-                      : item.type === "comment"
-                        ? "#3859ff"
-                        : "#94a3b8";
-              return (
-                <rect
-                  key={item.id}
-                  x={rx}
-                  y={ry}
-                  width={rw}
-                  height={rh}
-                  fill={fill}
-                  stroke={item.type === "frame" ? "#3859ff" : "rgba(0,0,0,0.18)"}
-                  strokeWidth={0.7}
-                  rx={1.5}
-                />
-              );
-            })}
+            {mapItems}
             <rect
               x={(viewWorldLeft - worldMinX) * scale}
               y={(viewWorldTop - worldMinY) * scale}

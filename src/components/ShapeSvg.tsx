@@ -186,14 +186,21 @@ export function buildConnectorPath(
 
   if (routeStyle === "elbow") {
     const sDir = sideDir(startSide, dx, dy);
+    const eDir = sideDir(endSide, -dx, -dy);
+    // One end sideways, the other up or down: a single corner.
+    if ((sDir.x === 0) !== (eDir.x === 0)) {
+      const corner = sDir.x !== 0 ? { x: end.x, y: start.y } : { x: start.x, y: end.y };
+      return { d: `M ${start.x} ${start.y} L ${corner.x} ${corner.y} L ${end.x} ${end.y}`, mid: corner };
+    }
     if (sDir.x !== 0) {
-      const mx = (start.x + end.x) / 2;
+      // Both ends on the same side: go around outside instead of through the boxes.
+      const mx = sDir.x !== eDir.x ? (start.x + end.x) / 2 : sDir.x > 0 ? Math.max(start.x, end.x) + 30 : Math.min(start.x, end.x) - 30;
       return {
         d: `M ${start.x} ${start.y} L ${mx} ${start.y} L ${mx} ${end.y} L ${end.x} ${end.y}`,
         mid: { x: mx, y: (start.y + end.y) / 2 },
       };
     }
-    const my = (start.y + end.y) / 2;
+    const my = sDir.y !== eDir.y ? (start.y + end.y) / 2 : sDir.y > 0 ? Math.max(start.y, end.y) + 30 : Math.min(start.y, end.y) - 30;
     return {
       d: `M ${start.x} ${start.y} L ${start.x} ${my} L ${end.x} ${my} L ${end.x} ${end.y}`,
       mid: { x: (start.x + end.x) / 2, y: my },

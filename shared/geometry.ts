@@ -47,6 +47,16 @@ export function chooseAutoAnchor(from: BoardItem, toPoint: Point): Exclude<Ancho
   return dy >= 0 ? "bottom" : "top";
 }
 
+/** The side of `from` that faces `to`, judged by the gap between the two boxes. */
+function facingSide(from: BoardItem, to: BoardItem): Exclude<AnchorSide, "auto" | "center"> {
+  const gapX = Math.max(to.x - (from.x + from.width), from.x - (to.x + to.width));
+  const gapY = Math.max(to.y - (from.y + from.height), from.y - (to.y + to.height));
+  const a = getItemCenter(from);
+  const b = getItemCenter(to);
+  if (gapX >= gapY) return b.x >= a.x ? "right" : "left";
+  return b.y >= a.y ? "bottom" : "top";
+}
+
 export function resolveConnectorEndpoints(
   connector: ConnectorItem,
   itemMap: Map<string, BoardItem>,
@@ -62,12 +72,15 @@ export function resolveConnectorEndpoints(
   const targetRef = toItem ? getItemCenter(toItem) : end;
   const sourceRef = fromItem ? getItemCenter(fromItem) : start;
 
+  // Straight arrows keep the centre-line rule, so boards drawn that way look as before.
+  const facing = connector.routeStyle !== "straight" && fromItem && toItem;
+
   if (fromItem) {
-    startSide = connector.fromAnchor === "auto" ? chooseAutoAnchor(fromItem, targetRef) : connector.fromAnchor;
+    startSide = connector.fromAnchor === "auto" ? (facing ? facingSide(fromItem, toItem) : chooseAutoAnchor(fromItem, targetRef)) : connector.fromAnchor;
     start = getAnchorPoint(fromItem, startSide);
   }
   if (toItem) {
-    endSide = connector.toAnchor === "auto" ? chooseAutoAnchor(toItem, sourceRef) : connector.toAnchor;
+    endSide = connector.toAnchor === "auto" ? (facing ? facingSide(toItem, fromItem) : chooseAutoAnchor(toItem, sourceRef)) : connector.toAnchor;
     end = getAnchorPoint(toItem, endSide);
   }
 
